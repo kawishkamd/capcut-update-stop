@@ -17,7 +17,7 @@ name = "capcut-blocker"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "links", "wayland", "x11"] }
 # Deliberately minimal. More are added per milestone (see README "Plan"):
 #   download milestone  -> ureq (rustls, no tokio) + sha2
 #   engine milestone    -> thiserror

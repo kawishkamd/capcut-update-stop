@@ -69,8 +69,8 @@ enum Event {
 pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 760.0])
-            .with_min_inner_size([460.0, 560.0])
+            .with_inner_size([520.0, 720.0])
+            .with_min_inner_size([460.0, 520.0])
             .with_icon(Arc::new(app_icon()))
             .with_title("CapCut Update Blocker"),
         ..Default::default()
@@ -196,9 +196,6 @@ impl eframe::App for BlockerApp {
             .fill(BG)
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                self.header(ui);
-                ui.add_space(12.0);
-
                 // The cards scroll; the activity strip and footer stay pinned
                 // below them so a new log line is never pushed off-screen.
                 let bottom_reserve = if self.log.is_empty() { 100.0 } else { 220.0 };
@@ -229,45 +226,6 @@ impl eframe::App for BlockerApp {
 }
 
 impl BlockerApp {
-    fn header(&self, ui: &mut egui::Ui) {
-        let (color, label, _) = self.status();
-        ui.horizontal(|ui| {
-            logo(ui, 26.0);
-            ui.add_space(2.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(
-                    RichText::new("CapCut Blocker")
-                        .family(semibold())
-                        .size(16.0)
-                        .color(TEXT),
-                );
-                ui.label(
-                    RichText::new("Version guard & update blocker")
-                        .size(11.5)
-                        .color(DIM),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                egui::Frame::new()
-                    .fill(color.gamma_multiply(0.14))
-                    .corner_radius(CornerRadius::same(20))
-                    .inner_margin(Margin::symmetric(10, 5))
-                    .show(ui, |ui| {
-                        // Inside the right-to-left header, the first widget added
-                        // is the right-most one: label first, dot last.
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new(label).size(11.5).color(color));
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 3.0, color);
-                        });
-                    });
-            });
-        });
-    }
-
     fn status(&self) -> (Color32, &'static str, String) {
         if self.blocked {
             (
@@ -291,7 +249,7 @@ impl BlockerApp {
     }
 
     fn status_card(&mut self, ui: &mut egui::Ui) {
-        let (_, _, blurb) = self.status();
+        let (color, label, blurb) = self.status();
         let version = self.version_label();
 
         card(ui, |ui| {
@@ -304,6 +262,25 @@ impl BlockerApp {
                             .size(24.0)
                             .color(TEXT),
                     );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    egui::Frame::new()
+                        .fill(color.gamma_multiply(0.14))
+                        .corner_radius(CornerRadius::same(20))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            // Inside the right-to-left layout, the first widget added
+                            // is the right-most one: label first, dot last.
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(RichText::new(label).size(11.5).color(color));
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(6.0, 6.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(rect.center(), 3.0, color);
+                            });
+                        });
                 });
             });
             ui.add_space(4.0);
@@ -798,21 +775,6 @@ fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let x = egui::lerp((rect.left() + 10.5)..=(rect.right() - 10.5), t);
     p.circle_filled(egui::pos2(x, rect.center().y), 7.5, Color32::WHITE);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn logo(ui: &mut egui::Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(7), ACCENT);
-    let bar_w = size * 0.13;
-    let bar_h = size * 0.40;
-    let gap = size * 0.10;
-    let cy = rect.center().y;
-    for dx in [-(bar_w + gap) / 2.0, (bar_w + gap) / 2.0] {
-        let cx = rect.center().x + dx;
-        let bar = egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(bar_w, bar_h));
-        p.rect_filled(bar, CornerRadius::same(2), Color32::WHITE);
-    }
 }
 
 fn level_color(l: Level) -> Color32 {
