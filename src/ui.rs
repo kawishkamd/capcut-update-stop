@@ -7,13 +7,36 @@
 
 use capcut_blocker::app::download::{self, Verification, VERSIONS};
 use capcut_blocker::app::engine::{self, BlockConfig};
-use eframe::egui;
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------------------
+// Palette: one near-black surface, one raised card, one accent. Everything
+// else is a neutral step so the single blue element stays the focal point.
+// ---------------------------------------------------------------------------
+
+const BG: Color32 = Color32::from_rgb(0x0A, 0x0C, 0x10);
+const CARD: Color32 = Color32::from_rgb(0x12, 0x16, 0x1D);
+const CARD_HOVER: Color32 = Color32::from_rgb(0x18, 0x1D, 0x26);
+const INSET: Color32 = Color32::from_rgb(0x0C, 0x0F, 0x14);
+const BORDER: Color32 = Color32::from_rgb(0x22, 0x29, 0x35);
+const BORDER_STRONG: Color32 = Color32::from_rgb(0x33, 0x3D, 0x4D);
+const TEXT: Color32 = Color32::from_rgb(0xE9, 0xEC, 0xF2);
+const MUTED: Color32 = Color32::from_rgb(0x96, 0xA0, 0xB0);
+const DIM: Color32 = Color32::from_rgb(0x67, 0x71, 0x82);
+const ACCENT: Color32 = Color32::from_rgb(0x3B, 0x82, 0xF6);
+const ACCENT_HOVER: Color32 = Color32::from_rgb(0x54, 0x92, 0xF8);
+const ACCENT_ACTIVE: Color32 = Color32::from_rgb(0x2C, 0x6E, 0xDC);
+const SUCCESS: Color32 = Color32::from_rgb(0x3D, 0xDC, 0x84);
+const WARN: Color32 = Color32::from_rgb(0xF5, 0xB5, 0x42);
+const DANGER: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 
 #[derive(Clone, Copy)]
 enum Level {
@@ -46,8 +69,9 @@ enum Event {
 pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([500.0, 720.0])
-            .with_min_inner_size([440.0, 600.0])
+            .with_inner_size([520.0, 760.0])
+            .with_min_inner_size([460.0, 560.0])
+            .with_icon(Arc::new(app_icon()))
             .with_title("CapCut Update Blocker"),
         ..Default::default()
     };
@@ -80,11 +104,8 @@ struct BlockerApp {
 
 impl BlockerApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(0x12, 0x12, 0x14);
-        visuals.window_fill = egui::Color32::from_rgb(0x1A, 0x1A, 0x1D);
-        visuals.selection.bg_fill = egui::Color32::from_rgb(0x00, 0x7A, 0xFF);
-        cc.egui_ctx.set_visuals(visuals);
+        install_fonts(&cc.egui_ctx);
+        install_style(&cc.egui_ctx);
 
         let root = capcut_root();
         let backup_root = backup_root_path();
@@ -132,6 +153,22 @@ impl BlockerApp {
         }
         self.last_poll = Instant::now();
     }
+
+    fn push_log(&mut self, msg: String, lvl: Level) {
+        self.log.push((msg, lvl));
+        // Keep only the tail: this is an activity feed, not a log file.
+        if self.log.len() > 200 {
+            self.log.drain(..self.log.len() - 200);
+        }
+    }
+
+    fn version_label(&self) -> String {
+        match &self.pin {
+            Some(v) => v.clone(),
+            None if self.installed => "Unknown".to_owned(),
+            None => "Not installed".to_owned(),
+        }
+    }
 }
 
 impl eframe::App for BlockerApp {
@@ -140,7 +177,7 @@ impl eframe::App for BlockerApp {
         // Drain worker events.
         while let Ok(ev) = self.evt_rx.try_recv() {
             match ev {
-                Event::Log(msg, lvl) => self.log.push((msg, lvl)),
+                Event::Log(msg, lvl) => self.push_log(msg, lvl),
                 Event::Progress(p) => self.progress = p,
                 Event::Finished => {
                     self.busy = false;
@@ -155,86 +192,150 @@ impl eframe::App for BlockerApp {
             self.poll_status();
         }
 
-        let dim = egui::Color32::from_rgb(0x8E, 0x8E, 0x93);
-        let accent = egui::Color32::from_rgb(0x00, 0x7A, 0xFF);
-        let card = egui::Color32::from_rgb(0x1A, 0x1A, 0x1D);
+        egui::Frame::new()
+            .fill(BG)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                self.header(ui);
+                ui.add_space(12.0);
 
-        egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.heading("CapCut Update Blocker");
-            ui.label(egui::RichText::new("Lock a version and stop forced updates.").color(dim));
-            ui.add_space(12.0);
-
-            // Status card.
-            let (text, col) = if self.blocked {
-                (
-                    "Protection active - updates blocked",
-                    egui::Color32::from_rgb(0x30, 0xD1, 0x58),
-                )
-            } else if self.installed {
-                ("CapCut installed - not blocked", accent)
-            } else {
-                (
-                    "CapCut not detected",
-                    egui::Color32::from_rgb(0xFF, 0x45, 0x3A),
-                )
-            };
-            egui::Frame::group(ui.style()).fill(card).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("●").color(col));
-                    ui.label(egui::RichText::new(text).color(col).strong());
+                // The cards scroll; the activity strip and footer stay pinned
+                // below them so a new log line is never pushed off-screen.
+                let bottom_reserve = if self.log.is_empty() { 100.0 } else { 220.0 };
+                let cards_height = (ui.available_height() - bottom_reserve).max(160.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("cards")
+                    .max_height(cards_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.status_card(ui);
+                        ui.add_space(8.0);
+                        self.options_card(ui);
+                        ui.add_space(8.0);
+                        self.downloader_card(ui);
+                    });
+                ui.add_space(8.0);
+                divider(ui);
+                ui.add_space(8.0);
+                self.activity_section(ui);
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    self.footer(ui);
                 });
             });
-            ui.add_space(12.0);
 
-            // Protection controls.
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("Protection").strong());
-                ui.add_space(6.0);
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+    }
+}
 
-                if !self.pin_choices.is_empty() {
-                    let choices = self.pin_choices.clone();
-                    ui.horizontal(|ui| {
-                        ui.label("Protect version:");
-                        egui::ComboBox::from_id_salt("pin")
-                            .selected_text(self.pin.clone().unwrap_or_else(|| "-".to_owned()))
-                            .show_ui(ui, |ui| {
-                                for v in &choices {
-                                    ui.selectable_value(&mut self.pin, Some(v.clone()), v.as_str());
-                                }
-                            });
-                    });
-                    ui.add_space(6.0);
-                }
-
-                ui.checkbox(&mut self.remove_watermark, "Remove export watermark");
-                ui.checkbox(
-                    &mut self.harden_acl,
-                    "Stronger lock (Deny-Write ACL) - experimental",
+impl BlockerApp {
+    fn header(&self, ui: &mut egui::Ui) {
+        let (color, label, _) = self.status();
+        ui.horizontal(|ui| {
+            logo(ui, 26.0);
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(
+                    RichText::new("CapCut Blocker")
+                        .family(semibold())
+                        .size(16.0)
+                        .color(TEXT),
                 );
                 ui.label(
-                    egui::RichText::new(
-                        "Harder to bypass than read-only; removable only by admin (Restore does). \
-                         Validate on Windows before relying on it.",
-                    )
-                    .color(dim)
-                    .small(),
+                    RichText::new("Version guard & update blocker")
+                        .size(11.5)
+                        .color(DIM),
                 );
-                ui.add_space(6.0);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::Frame::new()
+                    .fill(color.gamma_multiply(0.14))
+                    .corner_radius(CornerRadius::same(20))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        // Inside the right-to-left header, the first widget added
+                        // is the right-most one: label first, dot last.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new(label).size(11.5).color(color));
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 3.0, color);
+                        });
+                    });
+            });
+        });
+    }
 
-                let full = egui::vec2(ui.available_width(), 32.0);
-                let block_btn = ui.add_enabled(
-                    !self.busy,
-                    egui::Button::new(
-                        egui::RichText::new("🛡  Block Updates").color(egui::Color32::WHITE),
-                    )
-                    .fill(accent)
-                    .min_size(full),
-                );
-                if block_btn.clicked() {
+    fn status(&self) -> (Color32, &'static str, String) {
+        if self.blocked {
+            (
+                SUCCESS,
+                "Protected",
+                "Updates are blocked. CapCut stays on this version.".to_owned(),
+            )
+        } else if self.installed {
+            (
+                ACCENT,
+                "Ready",
+                "CapCut is installed. Lock this version to stop automatic updates.".to_owned(),
+            )
+        } else {
+            (
+                DANGER,
+                "Not detected",
+                "CapCut wasn't found on this PC. Install it below and it will be detected automatically.".to_owned(),
+            )
+        }
+    }
+
+    fn status_card(&mut self, ui: &mut egui::Ui) {
+        let (_, _, blurb) = self.status();
+        let version = self.version_label();
+
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("CURRENT VERSION").size(10.5).color(DIM));
+                    ui.label(
+                        RichText::new(version)
+                            .family(semibold())
+                            .size(24.0)
+                            .color(TEXT),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new(blurb).size(12.5).color(MUTED));
+            ui.add_space(12.0);
+
+            if self.pin_choices.len() > 1 {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Protect version").size(12.0).color(MUTED));
+                    egui::ComboBox::from_id_salt("pin")
+                        .width(140.0)
+                        .selected_text(self.pin.clone().unwrap_or_else(|| "-".to_owned()))
+                        .show_ui(ui, |ui| {
+                            let choices = self.pin_choices.clone();
+                            for v in &choices {
+                                ui.selectable_value(&mut self.pin, Some(v.clone()), v.as_str());
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+            }
+
+            if self.blocked {
+                if primary(ui, "Restore original files", 40.0, !self.busy).clicked() {
                     self.busy = true;
-                    self.log
-                        .push(("Dispatching block...".to_owned(), Level::Info));
+                    self.push_log("Restoring original files...".to_owned(), Level::Info);
+                    self.cmd_tx.send(Command::Restore).ok();
+                }
+                ui.add_space(8.0);
+                if ghost(ui, "Re-apply protection", 34.0, !self.busy).clicked() {
+                    self.busy = true;
+                    self.push_log("Applying protection...".to_owned(), Level::Info);
                     self.cmd_tx
                         .send(Command::Block {
                             pin: self.pin.clone(),
@@ -243,148 +344,525 @@ impl eframe::App for BlockerApp {
                         })
                         .ok();
                 }
-                ui.add_space(4.0);
-
-                let restore_btn = ui.add_enabled(
-                    !self.busy && self.blocked,
-                    egui::Button::new("🔓  Restore Original")
-                        .min_size(egui::vec2(ui.available_width(), 30.0)),
-                );
-                if restore_btn.clicked() {
+            } else {
+                if primary(ui, "Block updates", 40.0, !self.busy).clicked() {
                     self.busy = true;
-                    self.log
-                        .push(("Dispatching restore...".to_owned(), Level::Info));
-                    self.cmd_tx.send(Command::Restore).ok();
+                    self.push_log("Applying protection...".to_owned(), Level::Info);
+                    self.cmd_tx
+                        .send(Command::Block {
+                            pin: self.pin.clone(),
+                            harden_acl: self.harden_acl,
+                            remove_watermark: self.remove_watermark,
+                        })
+                        .ok();
                 }
-                ui.add_space(4.0);
+                ui.add_space(8.0);
+                let _ = ghost(ui, "Restore original files", 34.0, false);
+            }
 
-                if ui
-                    .add(
-                        egui::Button::new("☕  Support on Ko-fi")
-                            .min_size(egui::vec2(ui.available_width(), 28.0)),
-                    )
-                    .clicked()
+            if self.busy && !self.downloading {
+                ui.add_space(10.0);
+                ui.add(
+                    egui::ProgressBar::new(0.0)
+                        .fill(ACCENT)
+                        .animate(true)
+                        .desired_height(4.0)
+                        .corner_radius(CornerRadius::same(2)),
+                );
+            }
+        });
+    }
+
+    fn options_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            ui.label(RichText::new("OPTIONS").size(10.5).color(DIM));
+            ui.add_space(6.0);
+            setting_row(
+                ui,
+                &mut self.remove_watermark,
+                "Remove export watermark",
+                "Swaps CapCut's watermark image for a transparent one.",
+            );
+            ui.add_space(8.0);
+            setting_row(
+                ui,
+                &mut self.harden_acl,
+                "Stronger lock",
+                "Experimental. Adds a Windows deny-write rule.",
+            );
+        });
+    }
+
+    fn downloader_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            ui.label(RichText::new("GET ANOTHER VERSION").size(10.5).color(DIM));
+            ui.add_space(6.0);
+
+            if self.downloading {
+                let label = VERSIONS
+                    .get(self.download_sel)
+                    .map(|v| v.label)
+                    .unwrap_or("-");
+                let pct = (self.progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Downloading {label}"))
+                            .size(12.5)
+                            .color(TEXT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{pct}%")).size(12.0).color(MUTED));
+                    });
+                });
+                ui.add_space(8.0);
+                ui.add(
+                    egui::ProgressBar::new(self.progress)
+                        .fill(ACCENT)
+                        .desired_height(6.0)
+                        .corner_radius(CornerRadius::same(3)),
+                );
+                ui.add_space(8.0);
+                if ghost(ui, "Cancel download", 32.0, true).clicked() {
+                    self.cancel_flag.store(true, Ordering::Relaxed);
+                    self.push_log("Cancelling download...".to_owned(), Level::Warn);
+                }
+            } else {
+                ui.label(RichText::new("Version").size(11.5).color(MUTED));
+                let combo_w = (ui.available_width() - 122.0).max(200.0);
+                ui.horizontal(|ui| {
+                    let selected = VERSIONS
+                        .get(self.download_sel)
+                        .map(|v| v.label)
+                        .unwrap_or("-");
+                    egui::ComboBox::from_id_salt("dl")
+                        .width(combo_w)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for (i, v) in VERSIONS.iter().enumerate() {
+                                ui.selectable_value(&mut self.download_sel, i, v.label);
+                            }
+                        });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let resp = ui.add_enabled(
+                            !self.busy,
+                            egui::Button::new("Download")
+                                .min_size(egui::vec2(110.0, 30.0))
+                                .corner_radius(CornerRadius::same(8)),
+                        );
+                        let resp = if !self.busy {
+                            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        } else {
+                            resp
+                        };
+                        if resp.clicked() {
+                            let label = VERSIONS
+                                .get(self.download_sel)
+                                .map(|v| v.label)
+                                .unwrap_or("-");
+                            self.busy = true;
+                            self.downloading = true;
+                            self.progress = 0.0;
+                            self.cancel_flag.store(false, Ordering::Relaxed);
+                            self.push_log(format!("Downloading {label}..."), Level::Info);
+                            self.cmd_tx
+                                .send(Command::Download {
+                                    index: self.download_sel,
+                                })
+                                .ok();
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    fn activity_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("ACTIVITY").size(10.5).color(DIM));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.log.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("Clear").size(11.0).color(DIM))
+                                .frame(false),
+                        )
+                        .clicked()
                 {
+                    self.log.clear();
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        if self.log.is_empty() {
+            ui.label(
+                RichText::new("Nothing yet. Actions and download progress appear here.")
+                    .size(11.5)
+                    .color(DIM),
+            );
+            return;
+        }
+
+        // Reserve space for frame padding (20px) + footer strip (36px) so the
+        // log box never clips or pushes the footer off-screen at min height.
+        let log_max_h = (ui.available_height() - 56.0).clamp(64.0, 140.0);
+        egui::Frame::new()
+            .fill(INSET)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("activity")
+                    .max_height(log_max_h)
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for (msg, lvl) in &self.log {
+                            ui.label(
+                                RichText::new(msg)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(level_color(*lvl)),
+                            );
+                        }
+                    });
+            });
+    }
+
+    fn footer(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .size(11.0)
+                    .color(DIM),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clicked = ui
+                    .scope(|ui| {
+                        ui.style_mut().spacing.button_padding = egui::vec2(10.0, 4.0);
+                        let w = &mut ui.style_mut().visuals.widgets;
+                        w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                        w.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+                        w.hovered.weak_bg_fill = CARD_HOVER;
+                        w.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+                        w.active.weak_bg_fill = CARD_HOVER;
+                        w.active.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+                        ui.add(
+                            egui::Button::new(
+                                RichText::new("Support on Ko-fi").size(11.5).color(MUTED),
+                            )
+                            .min_size(egui::vec2(0.0, 26.0))
+                            .corner_radius(CornerRadius::same(7)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    })
+                    .inner;
+                if clicked {
                     ui.ctx()
                         .open_url(egui::OpenUrl::new_tab("https://ko-fi.com/kayz"));
                 }
             });
-            ui.add_space(12.0);
-
-            // Installer downloader.
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("Installer Downloader").strong());
-                ui.add_space(6.0);
-
-                let selected = VERSIONS
-                    .get(self.download_sel)
-                    .map(|v| v.label)
-                    .unwrap_or("-");
-                egui::ComboBox::from_id_salt("dl")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for (i, v) in VERSIONS.iter().enumerate() {
-                            ui.selectable_value(&mut self.download_sel, i, v.label);
-                        }
-                    });
-                ui.add_space(6.0);
-
-                if self.downloading {
-                    ui.add(
-                        egui::ProgressBar::new(self.progress)
-                            .show_percentage()
-                            .desired_height(10.0),
-                    );
-                    ui.add_space(4.0);
-                    if ui
-                        .add(
-                            egui::Button::new("Cancel Download")
-                                .min_size(egui::vec2(ui.available_width(), 28.0)),
-                        )
-                        .clicked()
-                    {
-                        self.cancel_flag.store(true, Ordering::Relaxed);
-                        self.log
-                            .push(("Cancelling download...".to_owned(), Level::Warn));
-                    }
-                } else {
-                    let dl_btn = ui.add_enabled(
-                        !self.busy,
-                        egui::Button::new("Download Installer")
-                            .min_size(egui::vec2(ui.available_width(), 28.0)),
-                    );
-                    if dl_btn.clicked() {
-                        let label = VERSIONS
-                            .get(self.download_sel)
-                            .map(|v| v.label)
-                            .unwrap_or("-");
-                        self.busy = true;
-                        self.downloading = true;
-                        self.progress = 0.0;
-                        self.cancel_flag.store(false, Ordering::Relaxed);
-                        self.log
-                            .push((format!("Downloading {label}..."), Level::Info));
-                        self.cmd_tx
-                            .send(Command::Download {
-                                index: self.download_sel,
-                            })
-                            .ok();
-                    }
-                }
-            });
-            ui.add_space(12.0);
-
-            // Activity log.
-            ui.label(egui::RichText::new("Activity Log").strong());
-            egui::Frame::group(ui.style())
-                .fill(egui::Color32::from_rgb(0x0E, 0x0E, 0x11))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(170.0)
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            if self.log.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("No activity yet.")
-                                        .color(dim)
-                                        .monospace(),
-                                );
-                            }
-                            for (msg, lvl) in &self.log {
-                                ui.label(
-                                    egui::RichText::new(msg)
-                                        .color(level_color(*lvl))
-                                        .monospace(),
-                                );
-                            }
-                        });
-                });
-
-            // Indeterminate bar for block/restore; downloads show their own
-            // percentage bar in the downloader group above.
-            if self.busy && !self.downloading {
-                ui.add_space(6.0);
-                ui.add(
-                    egui::ProgressBar::new(0.0)
-                        .animate(true)
-                        .desired_height(6.0),
-                );
-            }
         });
-
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 }
 
-fn level_color(l: Level) -> egui::Color32 {
+// ---------------------------------------------------------------------------
+// Styling helpers
+// ---------------------------------------------------------------------------
+
+fn semibold() -> FontFamily {
+    FontFamily::Name("semibold".into())
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "inter".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/Inter-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "inter-semibold".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/Inter-SemiBold.ttf"
+        ))),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "inter".to_owned());
+    fonts.families.insert(
+        semibold(),
+        vec!["inter-semibold".to_owned(), "inter".to_owned()],
+    );
+    ctx.set_fonts(fonts);
+}
+
+fn install_style(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        style.text_styles = [
+            (egui::TextStyle::Heading, FontId::new(20.0, semibold())),
+            (
+                egui::TextStyle::Body,
+                FontId::new(13.5, FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Button,
+                FontId::new(13.5, FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Small,
+                FontId::new(11.0, FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Monospace,
+                FontId::new(11.0, FontFamily::Monospace),
+            ),
+        ]
+        .into();
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(14.0, 7.0);
+        style.spacing.interact_size.y = 30.0;
+        style.spacing.scroll.floating = false;
+        style.spacing.scroll.foreground_color = false;
+        style.spacing.scroll.bar_width = 6.0;
+        style.visuals = visuals();
+    });
+}
+
+fn visuals() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    v.window_fill = CARD;
+    v.extreme_bg_color = INSET;
+    v.faint_bg_color = CARD;
+    v.override_text_color = Some(TEXT);
+    v.selection.bg_fill = ACCENT.gamma_multiply(0.5);
+    v.selection.stroke = Stroke::new(1.0, TEXT);
+    v.hyperlink_color = ACCENT_HOVER;
+    v.window_corner_radius = CornerRadius::same(12);
+    v.menu_corner_radius = CornerRadius::same(9);
+
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = CARD;
+    w.noninteractive.weak_bg_fill = CARD;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.noninteractive.corner_radius = CornerRadius::same(8);
+
+    w.inactive.bg_fill = BORDER_STRONG;
+    w.inactive.weak_bg_fill = CARD_HOVER;
+    w.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.inactive.corner_radius = CornerRadius::same(8);
+
+    w.hovered.bg_fill = Color32::from_rgb(0x49, 0x56, 0x69);
+    w.hovered.weak_bg_fill = Color32::from_rgb(0x20, 0x27, 0x33);
+    w.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+    w.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    w.hovered.corner_radius = CornerRadius::same(8);
+
+    w.active.bg_fill = Color32::from_rgb(0x59, 0x68, 0x7E);
+    w.active.weak_bg_fill = Color32::from_rgb(0x27, 0x30, 0x3E);
+    w.active.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+    w.active.fg_stroke = Stroke::new(1.0, TEXT);
+    w.active.corner_radius = CornerRadius::same(8);
+
+    w.open.bg_fill = CARD_HOVER;
+    w.open.weak_bg_fill = CARD_HOVER;
+    w.open.bg_stroke = Stroke::new(1.0, BORDER);
+    w.open.corner_radius = CornerRadius::same(6);
+    v
+}
+
+fn divider(ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, BORDER);
+}
+
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            add(ui);
+        });
+}
+
+fn primary(ui: &mut egui::Ui, text: &str, height: f32, enabled: bool) -> egui::Response {
+    let width = ui.available_width();
+    let fg = if enabled {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0xC9, 0xD6, 0xF2).gamma_multiply(0.6)
+    };
+    ui.scope(|ui| {
+        let w = &mut ui.style_mut().visuals.widgets;
+        w.inactive.weak_bg_fill = ACCENT;
+        w.inactive.bg_stroke = Stroke::NONE;
+        w.hovered.weak_bg_fill = ACCENT_HOVER;
+        w.hovered.bg_stroke = Stroke::NONE;
+        w.active.weak_bg_fill = ACCENT_ACTIVE;
+        w.active.bg_stroke = Stroke::NONE;
+        w.noninteractive.weak_bg_fill = ACCENT.gamma_multiply(0.35);
+        w.noninteractive.bg_stroke = Stroke::NONE;
+        let resp = ui.add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(text).size(14.0).color(fg))
+                .min_size(egui::vec2(width, height))
+                .corner_radius(CornerRadius::same(9)),
+        );
+        if enabled {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            resp
+        }
+    })
+    .inner
+}
+
+fn ghost(ui: &mut egui::Ui, text: &str, height: f32, enabled: bool) -> egui::Response {
+    let width = ui.available_width();
+    let fg = if enabled { MUTED } else { DIM };
+    ui.scope(|ui| {
+        let w = &mut ui.style_mut().visuals.widgets;
+        w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        w.inactive.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+        w.hovered.weak_bg_fill = CARD_HOVER;
+        w.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+        w.active.weak_bg_fill = CARD_HOVER;
+        w.active.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+        w.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
+        w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+        w.noninteractive.fg_stroke = Stroke::new(1.0, DIM);
+        let resp = ui.add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(text).size(12.5).color(fg))
+                .min_size(egui::vec2(width, height))
+                .corner_radius(CornerRadius::same(9)),
+        );
+        if enabled {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            resp
+        }
+    })
+    .inner
+}
+
+fn setting_row(ui: &mut egui::Ui, on: &mut bool, title: &str, desc: &str) {
+    let row_width = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width(row_width - 56.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(title).size(12.5).color(TEXT));
+            ui.label(RichText::new(desc).size(11.5).color(DIM));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            switch(ui, on);
+        });
+    });
+}
+
+fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(38.0, 21.0), egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let track = if *on {
+        if resp.hovered() {
+            ACCENT_HOVER
+        } else {
+            ACCENT
+        }
+    } else if resp.hovered() {
+        BORDER_STRONG
+    } else {
+        BORDER
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(11), track);
+    let x = egui::lerp((rect.left() + 10.5)..=(rect.right() - 10.5), t);
+    p.circle_filled(egui::pos2(x, rect.center().y), 7.5, Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn logo(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(7), ACCENT);
+    let bar_w = size * 0.13;
+    let bar_h = size * 0.40;
+    let gap = size * 0.10;
+    let cy = rect.center().y;
+    for dx in [-(bar_w + gap) / 2.0, (bar_w + gap) / 2.0] {
+        let cx = rect.center().x + dx;
+        let bar = egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(bar_w, bar_h));
+        p.rect_filled(bar, CornerRadius::same(2), Color32::WHITE);
+    }
+}
+
+fn level_color(l: Level) -> Color32 {
     match l {
-        Level::Info => egui::Color32::from_rgb(0xA1, 0xA1, 0xAA),
-        Level::Success => egui::Color32::from_rgb(0x30, 0xD1, 0x58),
-        Level::Warn => egui::Color32::from_rgb(0xFF, 0x9F, 0x0A),
-        Level::Error => egui::Color32::from_rgb(0xFF, 0x45, 0x3A),
+        Level::Info => MUTED,
+        Level::Success => SUCCESS,
+        Level::Warn => WARN,
+        Level::Error => DANGER,
     }
 }
+
+/// A 64x64 window/taskbar icon: accent rounded square with a pause glyph.
+fn app_icon() -> egui::IconData {
+    const N: u32 = 64;
+    let mut rgba = vec![0u8; (N * N * 4) as usize];
+    let radius = 14.0f32;
+    let half = N as f32 / 2.0;
+    for y in 0..N {
+        for x in 0..N {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let qx = (px - half).abs() - (half - radius);
+            let qy = (py - half).abs() - (half - radius);
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let d = outside + qx.max(qy).min(0.0) - radius;
+            let i = ((y * N + x) * 4) as usize;
+            let alpha = (0.5 - d).clamp(0.0, 1.0);
+            if alpha > 0.0 {
+                let in_bar =
+                    |cx: f32, w: f32| (px - cx).abs() <= w / 2.0 && (py - half).abs() <= 13.0;
+                let a = (alpha * 255.0).round() as u8;
+                let color = if in_bar(25.0, 7.0) || in_bar(39.0, 7.0) {
+                    [255, 255, 255, a]
+                } else {
+                    [0x3B, 0x82, 0xF6, a]
+                };
+                rgba[i..i + 4].copy_from_slice(&color);
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: N,
+        height: N,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker thread (unchanged): owns the engine, talks over channels only.
+// ---------------------------------------------------------------------------
 
 fn spawn_worker(
     root: PathBuf,
