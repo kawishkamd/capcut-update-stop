@@ -21,7 +21,7 @@ eframe = { version = "0.37.0", default-features = false, features = ["default_fo
 # Deliberately minimal. More are added per milestone (see README "Plan"):
 #   download milestone  -> ureq (rustls, no tokio) + sha2
 #   engine milestone    -> thiserror
-#   windows build       -> windows-sys + embed-manifest (build-dep)
+#   windows build       -> windows-sys + embed-manifest + winresource (build-dep)
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.2"
@@ -38,6 +38,7 @@ strip = true         # strip symbols
 
 [build-dependencies]
 embed-manifest = "1.5.1"
+winresource = "0.1.34"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
