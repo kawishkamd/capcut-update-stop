@@ -9,6 +9,7 @@
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -92,10 +93,20 @@ pub fn download(
     use ureq::config::Config;
     use ureq::tls::{TlsConfig, TlsProvider};
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
+
     // Explicitly select native-tls (SChannel on Windows, OpenSSL on Linux) so
     // the default provider choice can't silently require a backend we didn't
-    // compile.
+    // compile. Bound connection/read stalls so a dead CDN fails instead of
+    // hanging indefinitely, while leaving total body time unbounded for large
+    // installers.
     let agent = Config::builder()
+        .timeout_resolve(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(20)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
         .tls_config(
             TlsConfig::builder()
                 .provider(TlsProvider::NativeTls)
@@ -104,10 +115,15 @@ pub fn download(
         .build()
         .new_agent();
 
-    let mut resp = agent
-        .get(url)
-        .call()
-        .map_err(|e| DownloadError::Http(e.to_string()))?;
+    let mut resp = match agent.get(url).call() {
+        Ok(r) => r,
+        Err(_) if cancel.load(Ordering::Relaxed) => return Err(DownloadError::Cancelled),
+        Err(e) => return Err(DownloadError::Http(e.to_string())),
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
 
     let total: u64 = resp
         .headers()
@@ -128,7 +144,7 @@ pub fn download(
     {
         let mut reader = resp.body_mut().as_reader();
         let mut file = std::fs::File::create(&part)?;
-        let mut buf = [0u8; 128 * 1024];
+        let mut buf = [0u8; 32 * 1024];
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -136,7 +152,19 @@ pub fn download(
                 let _ = std::fs::remove_file(&part);
                 return Err(DownloadError::Cancelled);
             }
-            let n = reader.read(&mut buf)?;
+            let n = match reader.read(&mut buf) {
+                Ok(n) => n,
+                Err(_) if cancel.load(Ordering::Relaxed) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&part);
+                    return Err(DownloadError::Cancelled);
+                }
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&part);
+                    return Err(e.into());
+                }
+            };
             if n == 0 {
                 break;
             }

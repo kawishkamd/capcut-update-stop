@@ -46,7 +46,7 @@ enum Level {
     Error,
 }
 
-/// UI -> worker.
+/// UI -> engine worker.
 enum Command {
     Block {
         pin: Option<String>,
@@ -54,23 +54,23 @@ enum Command {
         remove_watermark: bool,
     },
     Restore,
-    Download {
-        index: usize,
-    },
 }
 
-/// Worker -> UI.
+/// Workers -> UI.
 enum Event {
     Log(String, Level),
-    Progress(f32),
-    Finished,
+    EngineFinished,
+    DownloadLog(u64, String, Level),
+    DownloadProgress(u64, f32),
+    DownloadFinished(u64),
 }
 
 pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 720.0])
-            .with_min_inner_size([460.0, 520.0])
+            .with_inner_size([520.0, 740.0])
+            .with_resizable(false)
+            .with_maximize_button(false)
             .with_icon(Arc::new(app_icon()))
             .with_title("CapCut Update Blocker"),
         ..Default::default()
@@ -84,6 +84,7 @@ pub fn run() -> eframe::Result<()> {
 
 struct BlockerApp {
     cmd_tx: Sender<Command>,
+    evt_tx: Sender<Event>,
     evt_rx: Receiver<Event>,
     root: PathBuf,
     backup_root: PathBuf,
@@ -96,9 +97,9 @@ struct BlockerApp {
     harden_acl: bool,
     remove_watermark: bool,
     download_sel: usize,
-    downloading: bool,
+    active_download: Option<(u64, Arc<AtomicBool>)>,
+    next_download_id: u64,
     progress: f32,
-    cancel_flag: Arc<AtomicBool>,
     last_poll: Instant,
 }
 
@@ -109,16 +110,17 @@ impl BlockerApp {
 
         let root = capcut_root();
         let backup_root = backup_root_path();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let (cmd_tx, evt_rx) = spawn_worker(
+        let (evt_tx, evt_rx) = channel::<Event>();
+        let cmd_tx = spawn_worker(
             root.clone(),
             backup_root.clone(),
+            evt_tx.clone(),
             cc.egui_ctx.clone(),
-            cancel_flag.clone(),
         );
 
         let mut app = BlockerApp {
             cmd_tx,
+            evt_tx,
             evt_rx,
             root,
             backup_root,
@@ -131,13 +133,31 @@ impl BlockerApp {
             harden_acl: false,
             remove_watermark: true,
             download_sel: 1,
-            downloading: false,
+            active_download: None,
+            next_download_id: 1,
             progress: 0.0,
-            cancel_flag,
             last_poll: Instant::now() - Duration::from_secs(10),
         };
         app.poll_status();
         app
+    }
+
+    fn is_working(&self) -> bool {
+        self.busy || self.active_download.is_some()
+    }
+
+    fn is_active_download(&self, id: u64) -> bool {
+        self.active_download
+            .as_ref()
+            .is_some_and(|(cur, _)| *cur == id)
+    }
+
+    fn cancel_download(&mut self) {
+        if let Some((_, cancel)) = self.active_download.take() {
+            cancel.store(true, Ordering::Relaxed);
+            self.progress = 0.0;
+            self.push_log("Download cancelled.".to_owned(), Level::Warn);
+        }
     }
 
     fn poll_status(&mut self) {
@@ -178,12 +198,26 @@ impl eframe::App for BlockerApp {
         while let Ok(ev) = self.evt_rx.try_recv() {
             match ev {
                 Event::Log(msg, lvl) => self.push_log(msg, lvl),
-                Event::Progress(p) => self.progress = p,
-                Event::Finished => {
+                Event::EngineFinished => {
                     self.busy = false;
-                    self.downloading = false;
-                    self.progress = 0.0;
                     self.poll_status();
+                }
+                Event::DownloadLog(id, msg, lvl) => {
+                    if self.is_active_download(id) {
+                        self.push_log(msg, lvl);
+                    }
+                }
+                Event::DownloadProgress(id, p) => {
+                    if self.is_active_download(id) {
+                        self.progress = p;
+                    }
+                }
+                Event::DownloadFinished(id) => {
+                    if self.is_active_download(id) {
+                        self.active_download = None;
+                        self.progress = 0.0;
+                        self.poll_status();
+                    }
                 }
             }
         }
@@ -196,9 +230,10 @@ impl eframe::App for BlockerApp {
             .fill(BG)
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                // The cards scroll; the activity strip and footer stay pinned
-                // below them so a new log line is never pushed off-screen.
-                let bottom_reserve = if self.log.is_empty() { 100.0 } else { 220.0 };
+                // Keep enough vertical budget so all cards fit without a
+                // scrollbar in normal states while the activity log and footer
+                // stay pinned below them.
+                let bottom_reserve = if self.log.is_empty() { 96.0 } else { 204.0 };
                 let cards_height = (ui.available_height() - bottom_reserve).max(160.0);
                 egui::ScrollArea::vertical()
                     .id_salt("cards")
@@ -303,14 +338,15 @@ impl BlockerApp {
                 ui.add_space(8.0);
             }
 
+            let enabled = !self.is_working();
             if self.blocked {
-                if primary(ui, "Restore original files", 40.0, !self.busy).clicked() {
+                if primary(ui, "Restore original files", 40.0, enabled).clicked() {
                     self.busy = true;
                     self.push_log("Restoring original files...".to_owned(), Level::Info);
                     self.cmd_tx.send(Command::Restore).ok();
                 }
                 ui.add_space(8.0);
-                if ghost(ui, "Re-apply protection", 34.0, !self.busy).clicked() {
+                if ghost(ui, "Re-apply protection", 34.0, enabled).clicked() {
                     self.busy = true;
                     self.push_log("Applying protection...".to_owned(), Level::Info);
                     self.cmd_tx
@@ -322,7 +358,7 @@ impl BlockerApp {
                         .ok();
                 }
             } else {
-                if primary(ui, "Block updates", 40.0, !self.busy).clicked() {
+                if primary(ui, "Block updates", 40.0, enabled).clicked() {
                     self.busy = true;
                     self.push_log("Applying protection...".to_owned(), Level::Info);
                     self.cmd_tx
@@ -337,7 +373,7 @@ impl BlockerApp {
                 let _ = ghost(ui, "Restore original files", 34.0, false);
             }
 
-            if self.busy && !self.downloading {
+            if self.busy {
                 ui.add_space(10.0);
                 ui.add(
                     egui::ProgressBar::new(0.0)
@@ -375,7 +411,7 @@ impl BlockerApp {
             ui.label(RichText::new("GET ANOTHER VERSION").size(10.5).color(DIM));
             ui.add_space(6.0);
 
-            if self.downloading {
+            if self.active_download.is_some() {
                 let label = VERSIONS
                     .get(self.download_sel)
                     .map(|v| v.label)
@@ -384,28 +420,41 @@ impl BlockerApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("Downloading {label}"))
-                            .size(12.5)
-                            .color(TEXT),
+                            .size(11.5)
+                            .color(MUTED),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{pct}%")).size(12.0).color(MUTED));
+                        ui.label(RichText::new(format!("{pct}%")).size(11.5).color(TEXT));
                     });
                 });
-                ui.add_space(8.0);
-                ui.add(
-                    egui::ProgressBar::new(self.progress)
-                        .fill(ACCENT)
-                        .desired_height(6.0)
-                        .corner_radius(CornerRadius::same(3)),
-                );
-                ui.add_space(8.0);
-                if ghost(ui, "Cancel download", 32.0, true).clicked() {
-                    self.cancel_flag.store(true, Ordering::Relaxed);
-                    self.push_log("Cancelling download...".to_owned(), Level::Warn);
-                }
+                let bar_w = (ui.available_width() - 122.0).max(160.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(self.progress)
+                            .fill(ACCENT)
+                            .animate(self.progress <= 0.0)
+                            .desired_width(bar_w)
+                            .desired_height(6.0)
+                            .corner_radius(CornerRadius::same(3)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let resp = ui.add(
+                            egui::Button::new(RichText::new("Cancel").size(12.5).color(MUTED))
+                                .min_size(egui::vec2(110.0, 30.0))
+                                .corner_radius(CornerRadius::same(8)),
+                        );
+                        if resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.cancel_download();
+                        }
+                    });
+                });
             } else {
                 ui.label(RichText::new("Version").size(11.5).color(MUTED));
                 let combo_w = (ui.available_width() - 122.0).max(200.0);
+                let enabled = !self.is_working();
                 ui.horizontal(|ui| {
                     let selected = VERSIONS
                         .get(self.download_sel)
@@ -421,12 +470,12 @@ impl BlockerApp {
                         });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let resp = ui.add_enabled(
-                            !self.busy,
+                            enabled,
                             egui::Button::new("Download")
                                 .min_size(egui::vec2(110.0, 30.0))
                                 .corner_radius(CornerRadius::same(8)),
                         );
-                        let resp = if !self.busy {
+                        let resp = if enabled {
                             resp.on_hover_cursor(egui::CursorIcon::PointingHand)
                         } else {
                             resp
@@ -436,16 +485,19 @@ impl BlockerApp {
                                 .get(self.download_sel)
                                 .map(|v| v.label)
                                 .unwrap_or("-");
-                            self.busy = true;
-                            self.downloading = true;
+                            let id = self.next_download_id;
+                            self.next_download_id += 1;
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            self.active_download = Some((id, cancel.clone()));
                             self.progress = 0.0;
-                            self.cancel_flag.store(false, Ordering::Relaxed);
                             self.push_log(format!("Downloading {label}..."), Level::Info);
-                            self.cmd_tx
-                                .send(Command::Download {
-                                    index: self.download_sel,
-                                })
-                                .ok();
+                            spawn_download(
+                                id,
+                                self.download_sel,
+                                self.evt_tx.clone(),
+                                ui.ctx().clone(),
+                                cancel,
+                            );
                         }
                     });
                 });
@@ -481,8 +533,8 @@ impl BlockerApp {
         }
 
         // Reserve space for frame padding (20px) + footer strip (36px) so the
-        // log box never clips or pushes the footer off-screen at min height.
-        let log_max_h = (ui.available_height() - 56.0).clamp(64.0, 140.0);
+        // log box never clips or pushes the footer off-screen.
+        let log_max_h = (ui.available_height() - 56.0).clamp(64.0, 120.0);
         egui::Frame::new()
             .fill(INSET)
             .stroke(Stroke::new(1.0, BORDER))
@@ -823,17 +875,17 @@ fn app_icon() -> egui::IconData {
 }
 
 // ---------------------------------------------------------------------------
-// Worker thread (unchanged): owns the engine, talks over channels only.
+// Background workers: engine thread owns SystemOps; downloads run detached so
+// a slow or cancelled network call never blocks the UI or engine.
 // ---------------------------------------------------------------------------
 
 fn spawn_worker(
     root: PathBuf,
     backup_root: PathBuf,
+    evt_tx: Sender<Event>,
     ctx: egui::Context,
-    cancel: Arc<AtomicBool>,
-) -> (Sender<Command>, Receiver<Event>) {
+) -> Sender<Command> {
     let (cmd_tx, cmd_rx) = channel::<Command>();
-    let (evt_tx, evt_rx) = channel::<Event>();
 
     thread::spawn(move || {
         let sys = make_sys();
@@ -887,54 +939,62 @@ fn spawn_worker(
                         }
                     }
                 }
-                Command::Download { index } => {
-                    if let Some(entry) = VERSIONS.get(index) {
-                        let dest = downloads_dir().join(installer_filename(entry.label));
-                        // Progress callback: forward fractions to the UI and nudge
-                        // a repaint. Cancel is a shared flag the stream polls.
-                        let progress = |p: f32| {
-                            let _ = evt_tx.send(Event::Progress(p));
-                            ctx.request_repaint();
-                        };
-                        match download::download(entry.url, &dest, entry.sha256, &cancel, progress)
-                        {
-                            Ok(Verification::Verified) => {
-                                let _ = evt_tx.send(Event::Log(
-                                    format!("Saved & SHA-256 verified -> {}", dest.display()),
-                                    Level::Success,
-                                ));
-                            }
-                            Ok(Verification::Unverified) => {
-                                let _ = evt_tx.send(Event::Log(
-                                    format!(
-                                        "Saved -> {} (integrity not pinned for this version)",
-                                        dest.display()
-                                    ),
-                                    Level::Warn,
-                                ));
-                            }
-                            Err(download::DownloadError::Cancelled) => {
-                                let _ = evt_tx.send(Event::Log(
-                                    "Download cancelled.".to_owned(),
-                                    Level::Warn,
-                                ));
-                            }
-                            Err(e) => {
-                                let _ = evt_tx.send(Event::Log(
-                                    format!("Download failed: {e}"),
-                                    Level::Error,
-                                ));
-                            }
-                        }
-                    }
-                }
             }
-            let _ = evt_tx.send(Event::Finished);
+            let _ = evt_tx.send(Event::EngineFinished);
             ctx.request_repaint(); // nudge the UI to drain events promptly
         }
     });
 
-    (cmd_tx, evt_rx)
+    cmd_tx
+}
+
+fn spawn_download(
+    id: u64,
+    index: usize,
+    evt_tx: Sender<Event>,
+    ctx: egui::Context,
+    cancel: Arc<AtomicBool>,
+) {
+    thread::spawn(move || {
+        if let Some(entry) = VERSIONS.get(index) {
+            let dest = downloads_dir().join(installer_filename(entry.label));
+            let progress = |p: f32| {
+                let _ = evt_tx.send(Event::DownloadProgress(id, p));
+                ctx.request_repaint();
+            };
+            match download::download(entry.url, &dest, entry.sha256, &cancel, progress) {
+                Ok(Verification::Verified) => {
+                    let _ = evt_tx.send(Event::DownloadLog(
+                        id,
+                        format!("Saved & SHA-256 verified -> {}", dest.display()),
+                        Level::Success,
+                    ));
+                }
+                Ok(Verification::Unverified) => {
+                    let _ = evt_tx.send(Event::DownloadLog(
+                        id,
+                        format!(
+                            "Saved -> {} (integrity not pinned for this version)",
+                            dest.display()
+                        ),
+                        Level::Warn,
+                    ));
+                }
+                Err(download::DownloadError::Cancelled) => {
+                    // The UI already logged cancellation when Cancel was clicked.
+                }
+                Err(e) => {
+                    let _ = evt_tx.send(Event::DownloadLog(
+                        id,
+                        format!("Download failed: {e}"),
+                        Level::Error,
+                    ));
+                }
+            }
+        }
+        let _ = evt_tx.send(Event::DownloadFinished(id));
+        ctx.request_repaint();
+    });
 }
 
 #[cfg(windows)]
